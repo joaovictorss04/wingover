@@ -75,7 +75,7 @@ def scan() -> tuple[dict[str, Module], dict[str, list[str]]]:
                     # "from pkg import submodule" depends on the submodule, not on the package
                     subs = [f"{base}.{a.name}" for a in node.names]
                     names_only = [a for a in subs if a not in names]
-                    targets = subs if not names_only else [base] + subs
+                    targets = subs if not names_only else [base, *subs]
             for t in targets:
                 while t and t not in names:
                     t = t.rpartition(".")[0]

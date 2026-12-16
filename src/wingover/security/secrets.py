@@ -7,6 +7,7 @@ or logs.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 
@@ -41,10 +42,8 @@ def set_api_key(profile_name: str, key: str) -> None:
 def delete_api_key(profile_name: str) -> None:
     import keyring
 
-    try:
+    with contextlib.suppress(keyring.errors.PasswordDeleteError):
         keyring.delete_password(SERVICE, profile_name)
-    except keyring.errors.PasswordDeleteError:
-        pass
 
 
 def has_api_key(profile: ProviderProfile) -> bool:
