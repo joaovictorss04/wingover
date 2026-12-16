@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Wingover">
+  <title>Wingover</title>
+  <defs>
+    <linearGradient id="wing" x1="8" y1="46" x2="56" y2="14" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#22D3EE"/>
+      <stop offset="1" stop-color="#2DD4BF"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="#12141B"/>
+  <!-- a rising arc that rolls over: the "wingover" manoeuvre -->
+  <path d="M8 46 C18 18 44 8 56 22 C46 16 28 22 18 48 Z" fill="url(#wing)"/>
+  <!-- focus point: the agent's attention on the screen -->
+  <circle cx="44" cy="42" r="4.2" fill="#E7E9EE"/>
+</svg>

@@ -1,0 +1,58 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local tools, models and indexes (never publish)
+.tools/
+models/
+*.gguf
+*.onnx
+*.bin
+.codegraph/
+
+# Secrets and private data
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+secrets.json
+secrets.toml
+secrets.env
+secrets.yaml
+credentials*.json
+
+# Runtime data (logs, history, recordings, screenshots)
+*.log
+*.db
+*.sqlite
+*.wav
+*.mp3
+recordings/
+screenshots/
+logs/
+
+# Internal working notes (kept out of the public repo)
+.internal/
+_internal/
+.claude/settings.local.json
+
+# OS / editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp

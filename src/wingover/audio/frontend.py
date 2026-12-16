@@ -1,0 +1,195 @@
+"""Voice front-end: audio frames -> VAD -> segments -> speech-to-text -> events.
+
+Publishes ``SpeechStarted``, ``SpeechEnded``, ``BargeIn``,
+``TranscriptDelta(role="user", final=True)`` and ``UserUtterance``. Barge-in is
+reported as soon as the segmenter confirms speech while the assistant is
+speaking; ``on_barge_in`` is called synchronously so the speaker can be
+silenced before any transcription happens.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import re
+import time
+import unicodedata
+import uuid
+from collections.abc import Awaitable, Callable
+
+import numpy as np
+
+from wingover.audio.stream import AudioSource, Frame
+from wingover.audio.vad import Segment, Segmenter, SpeechStart, Vad
+from wingover.core.cancellation import CancelToken
+from wingover.core.config import AudioSettings
+from wingover.core.events import (
+    BargeIn,
+    EventBus,
+    SpeechEnded,
+    SpeechStarted,
+    TranscriptDelta,
+    UserUtterance,
+)
+from wingover.providers.base import AudioClip, SpeechToText, Transcript
+
+log = logging.getLogger(__name__)
+
+# Phrases Whisper-family models commonly hallucinate on noise/silence.
+_HALLUCINATIONS = {
+    "legendas pela comunidade amara.org",
+    "legenda adriana zanotto",
+    "obrigado.",
+    "obrigada.",
+    "thank you.",
+    "thanks for watching!",
+    "you",
+    "...",
+    "tchau.",
+}
+
+
+def _norm(text: str) -> str:
+    t = unicodedata.normalize("NFKD", text.lower())
+    return re.sub(r"\s+", " ", "".join(c for c in t if not unicodedata.combining(c))).strip()
+
+
+def is_probable_hallucination(text: str, duration_ms: int) -> bool:
+    n = _norm(text)
+    if not n or not re.search(r"\w", n):
+        return True
+    if n in {_norm(h) for h in _HALLUCINATIONS} and duration_ms < 1500:
+        return True
+    return "amara.org" in n
+
+
+class VoiceFrontend:
+    def __init__(
+        self,
+        bus: EventBus,
+        vad: Vad,
+        stt: SpeechToText | None,
+        settings: AudioSettings | None = None,
+        language: str = "pt-BR",
+        speaking: Callable[[], bool] | None = None,
+        on_barge_in: Callable[[], None] | None = None,
+        on_utterance: Callable[[str, Segment], Awaitable[None] | None] | None = None,
+        min_utterance_ms: int = 250,
+        vad_in_thread: bool = False,
+    ) -> None:
+        self.bus = bus
+        self.vad = vad
+        self.stt = stt
+        self.settings = settings or AudioSettings()
+        self.language = language
+        self._speaking = speaking or (lambda: False)
+        self.on_barge_in = on_barge_in
+        self.on_utterance = on_utterance
+        self.min_utterance_ms = min_utterance_ms
+        self.vad_in_thread = vad_in_thread
+        self.segmenter = Segmenter(self.settings.vad, vad.sample_rate, vad.frame_samples)
+        self.muted = False
+        self.barge_in_enabled = self.settings.barge_in
+        self.starts: list[SpeechStart] = []
+        self.segments: list[Segment] = []
+        self.transcripts: list[Transcript] = []
+        self.vad_ms_total = 0.0
+        self.frames_seen = 0
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    # -- control -------------------------------------------------------------------
+    @property
+    def assistant_speaking(self) -> bool:
+        return bool(self._speaking())
+
+    def set_speaking_source(self, fn: Callable[[], bool]) -> None:
+        self._speaking = fn
+
+    def mute(self) -> None:
+        self.muted = True
+        self.segmenter.reset()
+        self.vad.reset()
+
+    def unmute(self) -> None:
+        self.muted = False
+
+    @property
+    def vad_ms_per_frame(self) -> float:
+        return self.vad_ms_total / self.frames_seen if self.frames_seen else 0.0
+
+    # -- processing ------------------------------------------------------------------
+    async def run(self, source: AudioSource, cancel: CancelToken | None = None) -> None:
+        async for frame in source.frames():
+            if cancel is not None and cancel.cancelled:
+                break
+            await self.process_frame(frame)
+        await self.drain()
+
+    async def process_frame(self, frame: Frame) -> None:
+        if self.muted:
+            return
+        t0 = time.perf_counter()
+        if self.vad_in_thread:
+            prob = await asyncio.to_thread(self.vad, frame.pcm)
+        else:
+            prob = self.vad(frame.pcm)
+        self.vad_ms_total += (time.perf_counter() - t0) * 1000.0
+        self.frames_seen += 1
+        speaking = self.assistant_speaking
+        self.segmenter.barge_in_mode = speaking and self.barge_in_enabled
+        if speaking and not self.barge_in_enabled:
+            return  # half-duplex: ignore the mic while the assistant talks
+        for ev in self.segmenter.process(frame.pcm, prob, frame.t):
+            if isinstance(ev, SpeechStart):
+                self.starts.append(ev)
+                self.bus.publish(SpeechStarted(during_playback=ev.barge_in))
+                if ev.barge_in:
+                    self.bus.publish(BargeIn(latency_ms=ev.latency_ms))
+                    if self.on_barge_in is not None:
+                        try:
+                            self.on_barge_in()
+                        except Exception:
+                            log.exception("barge-in handler failed")
+            else:
+                self.segments.append(ev)
+                self.bus.publish(SpeechEnded(duration_ms=ev.duration_ms))
+                if ev.duration_ms >= self.min_utterance_ms:
+                    task = asyncio.create_task(self._transcribe(ev))
+                    self._tasks.add(task)
+                    task.add_done_callback(self._tasks.discard)
+
+    async def drain(self) -> None:
+        """Wait for pending transcriptions."""
+        while self._tasks:
+            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+
+    async def cancel_pending(self) -> None:
+        for t in list(self._tasks):
+            t.cancel()
+        for t in list(self._tasks):
+            with contextlib.suppress(BaseException):
+                await t
+
+    async def _transcribe(self, seg: Segment) -> None:
+        if self.stt is None:
+            return
+        try:
+            tr = await self.stt.transcribe(
+                AudioClip(seg.pcm.astype(np.int16), seg.sample_rate), self.language
+            )
+        except Exception as exc:
+            log.warning("transcription failed: %s", exc)
+            return
+        text = tr.text.strip()
+        if is_probable_hallucination(text, seg.duration_ms):
+            log.debug("dropped probable hallucination: %r", text)
+            return
+        self.transcripts.append(tr)
+        turn = uuid.uuid4().hex[:8]
+        self.bus.publish(TranscriptDelta(role="user", text=text, final=True, turn_id=turn))
+        self.bus.publish(UserUtterance(text=text, source="voice", turn_id=turn))
+        if self.on_utterance is not None:
+            res = self.on_utterance(text, seg)
+            if asyncio.iscoroutine(res):
+                await res
