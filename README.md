@@ -58,6 +58,13 @@ llama-server --host 127.0.0.1 --port 8080 -m Qwen3VL-8B-Instruct-Q4_K_M.gguf `
   --mmproj mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf -ngl 99 -c 24576 -np 1 -b 2048 -ub 2048 -fa on --jinja
 ```
 
+Or let Wingover start and stop the server for you (no background service):
+
+```powershell
+.\scripts\start-local.ps1 -LlamaServer <path>\llama-server.exe -Model <path>\Qwen3VL-8B-Instruct-Q4_K_M.gguf `
+  -MmProj <path>\mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf
+```
+
 Ollama and LM Studio also work (Settings → Models). **Cloud/hybrid**: store a key once
 (`uv run wingover keys set openai`) — it goes to Windows Credential Manager, never to a file.
 

@@ -60,6 +60,13 @@ llama-server --host 127.0.0.1 --port 8080 -m Qwen3VL-8B-Instruct-Q4_K_M.gguf `
   --mmproj mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf -ngl 99 -c 24576 -np 1 -b 2048 -ub 2048 -fa on --jinja
 ```
 
+Ou deixe o Wingover ligar e desligar o servidor sozinho (sem serviço em segundo plano):
+
+```powershell
+.\scripts\start-local.ps1 -LlamaServer <pasta>\llama-server.exe -Model <pasta>\Qwen3VL-8B-Instruct-Q4_K_M.gguf `
+  -MmProj <pasta>\mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf
+```
+
 Ollama e LM Studio também funcionam (Configurações → Modelos). **Nuvem/híbrido**: guarde a chave uma vez
 (`uv run wingover keys set openai`) — ela vai para o Gerenciador de Credenciais do Windows, nunca para um arquivo.
 
