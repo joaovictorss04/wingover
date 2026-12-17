@@ -36,6 +36,11 @@ from wingover.providers.base import AudioClip, SpeechToText, Transcript
 
 log = logging.getLogger(__name__)
 
+# Speculative transcription (GPU speech recognition only, unless forced):
+PARTIAL_EVERY_MS = 700  # live partial transcript while the user talks
+PREFINAL_SILENCE_MS = 150  # transcribe what was said as soon as the user pauses this long
+EARLY_END_SILENCE_MS = 220  # a complete instant command ends the utterance after this much silence
+
 # Phrases Whisper-family models commonly hallucinate on noise/silence.
 _HALLUCINATIONS = {
     "legendas pela comunidade amara.org",
@@ -91,6 +96,9 @@ class VoiceFrontend:
         speaking: Callable[[], bool] | None = None,
         echo_text: Callable[[], str] | None = None,
         on_speech_start: Callable[[], None] | None = None,
+        on_partial: Callable[[str], None] | None = None,
+        early_end: Callable[[str], bool] | None = None,
+        speculative: bool | None = None,
         on_barge_in: Callable[[], None] | None = None,
         on_utterance: Callable[[str, Segment], Awaitable[None] | None] | None = None,
         min_utterance_ms: int = 250,
@@ -104,6 +112,15 @@ class VoiceFrontend:
         self._speaking = speaking or (lambda: False)
         self.echo_text = echo_text
         self.on_speech_start = on_speech_start
+        self.on_partial = on_partial
+        self.early_end = early_end
+        self.speculative = speculative  # None = only when speech recognition runs on the GPU
+        self._spec_task: asyncio.Task[None] | None = None
+        self._spec: tuple[int, int, float, str] | None = None  # (segment id, frames, silence ms, text)
+        self._early_ok = False
+        self._last_partial_frames = 0
+        self.early_ends = 0
+        self.reused_transcripts = 0
         self.on_barge_in = on_barge_in
         self.on_utterance = on_utterance
         self.min_utterance_ms = min_utterance_ms
@@ -160,6 +177,7 @@ class VoiceFrontend:
         self.segmenter.barge_in_mode = speaking and self.barge_in_enabled
         if speaking and not self.barge_in_enabled:
             return  # half-duplex: ignore the mic while the assistant talks
+        run_before = self.segmenter.current
         for ev in self.segmenter.process(frame.pcm, prob, frame.t):
             if isinstance(ev, SpeechStart):
                 self.starts.append(ev)
@@ -177,12 +195,94 @@ class VoiceFrontend:
                         except Exception:
                             log.exception("barge-in handler failed")
             else:
-                self.segments.append(ev)
-                self.bus.publish(SpeechEnded(duration_ms=ev.duration_ms))
-                if ev.duration_ms >= self.min_utterance_ms:
-                    task = asyncio.create_task(self._transcribe(ev))
-                    self._tasks.add(task)
-                    task.add_done_callback(self._tasks.discard)
+                self._on_segment(ev, run_before)
+        if self._speculating():
+            self._speculate()
+
+    def _on_segment(self, seg: Segment, run: object | None) -> None:
+        self.segments.append(seg)
+        self.bus.publish(SpeechEnded(duration_ms=seg.duration_ms))
+        cached = self._cached_text(run)
+        self._spec, self._early_ok, self._last_partial_frames = None, False, 0
+        if seg.duration_ms >= self.min_utterance_ms:
+            if cached is not None:
+                self.reused_transcripts += 1
+            task = asyncio.create_task(self._transcribe(seg, cached))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+
+    # -- speculation: prepare while the user is still talking ----------------------------
+    def _speculating(self) -> bool:
+        if self.stt is None:
+            return False
+        if self.speculative is not None:
+            return self.speculative
+        return getattr(self.stt, "device", "") == "cuda"
+
+    def _cached_text(self, run: object | None) -> str | None:
+        """The pre-final transcript of ``run`` if nothing but silence was recorded after it."""
+        spec = self._spec
+        if run is None or spec is None or spec[0] != id(run):
+            return None
+        _, n_at, silence_at, text = spec
+        frames = len(run.frames)  # type: ignore[attr-defined]
+        gained = (frames - n_at) * self.segmenter.frame_ms
+        return text if run.silence_ms + 1e-6 >= silence_at + gained else None  # type: ignore[attr-defined]
+
+    def _speculate(self) -> None:
+        run = self.segmenter.current
+        if run is None:
+            return
+        if self._early_ok and run.silence_ms >= EARLY_END_SILENCE_MS and self._cached_text(run) is not None:
+            seg = self.segmenter.end_now()
+            if seg is not None:
+                self.early_ends += 1
+                self._on_segment(seg, run)
+            return
+        if self._spec_task is not None and not self._spec_task.done():
+            return
+        n = len(run.frames)
+        fm = self.segmenter.frame_ms
+        if run.silence_ms >= PREFINAL_SILENCE_MS:
+            if self._cached_text(run) is None:
+                self._spec_task = asyncio.create_task(self._prefinal(run, n, run.silence_ms))
+        elif (
+            self.on_partial is not None
+            and run.silence_ms == 0
+            and n * fm >= 600
+            and (n - self._last_partial_frames) * fm >= PARTIAL_EVERY_MS
+        ):
+            self._last_partial_frames = n
+            self._spec_task = asyncio.create_task(self._partial(run, n))
+
+    async def _stt_text(self, frames: list[np.ndarray]) -> str:
+        assert self.stt is not None
+        pcm = np.concatenate(frames).astype(np.int16)
+        tr = await self.stt.transcribe(AudioClip(pcm, self.segmenter.sample_rate), self.language)
+        return tr.text.strip()
+
+    async def _prefinal(self, run: object, n: int, silence_ms: float) -> None:
+        try:
+            text = await self._stt_text(run.frames[:n])  # type: ignore[attr-defined]
+        except Exception as exc:
+            log.debug("pre-final transcription failed: %s", exc)
+            return
+        if self.segmenter.current is not run:
+            return  # the utterance already ended; the normal path transcribes it
+        self._spec = (id(run), n, silence_ms, text)
+        self._early_ok = bool(text) and self.early_end is not None and bool(self.early_end(text))
+
+    async def _partial(self, run: object, n: int) -> None:
+        try:
+            text = await self._stt_text(run.frames[:n])  # type: ignore[attr-defined]
+        except Exception as exc:
+            log.debug("partial transcription failed: %s", exc)
+            return
+        if text and self.segmenter.current is run and self.on_partial is not None:
+            try:
+                self.on_partial(text)
+            except Exception:
+                log.exception("partial handler failed")
 
     async def drain(self) -> None:
         """Wait for pending transcriptions."""
@@ -196,16 +296,19 @@ class VoiceFrontend:
             with contextlib.suppress(BaseException):
                 await t
 
-    async def _transcribe(self, seg: Segment) -> None:
+    async def _transcribe(self, seg: Segment, cached: str | None = None) -> None:
         if self.stt is None:
             return
-        try:
-            tr = await self.stt.transcribe(
-                AudioClip(seg.pcm.astype(np.int16), seg.sample_rate), self.language
-            )
-        except Exception as exc:
-            log.warning("transcription failed: %s", exc)
-            return
+        if cached is not None:
+            tr = Transcript(cached, self.language, seg.duration_ms / 1000.0, 0.0)
+        else:
+            try:
+                tr = await self.stt.transcribe(
+                    AudioClip(seg.pcm.astype(np.int16), seg.sample_rate), self.language
+                )
+            except Exception as exc:
+                log.warning("transcription failed: %s", exc)
+                return
         text = tr.text.strip()
         if is_probable_hallucination(text, seg.duration_ms):
             log.debug("dropped probable hallucination: %r", text)

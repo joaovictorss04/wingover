@@ -8,6 +8,7 @@ forwarded to a :class:`TextSink` (the speaker) sentence by sentence.
 
 from __future__ import annotations
 
+import json
 import logging
 import platform
 import re
@@ -33,6 +34,20 @@ _VISUAL_CUES = re.compile(
     r"planilha|gr[aá]fico|imagem|c[oó]digo|erro|bot[aã]o|clique|clica|abra|abre|digite|escreva|organize|"
     r"analise|explique|look|see|this|here|click|open|type)\b"
 )
+
+
+# Tools whose repetition is normal (looking again, scrolling, waiting, pressing a key twice).
+_REPEATABLE_TOOLS = {
+    "observe_screen", "scroll", "wait", "press_keys", "list_windows", "read_file", "list_dir", "web_fetch",
+}  # fmt: skip
+
+
+def _signature(call: ToolCall) -> str:
+    return call.name + json.dumps(call.arguments, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _norm_text(text: str) -> str:
+    return re.sub(r"\W+", " ", text.casefold()).strip()
 
 
 class TextSink(Protocol):
@@ -203,6 +218,9 @@ class ComputerAgent:
 
         tools = self.registry.specs()
         final_text = ""
+        done_ok: set[str] = set()  # signatures of actions that already succeeded this turn
+        said: list[str] = []  # normalised text of each step, to catch a model stuck repeating itself
+        repeats = 0
         try:
             for step in range(1, self.max_steps + 1):
                 cancel.raise_if_cancelled()
@@ -236,17 +254,42 @@ class ComputerAgent:
                 if not resp.tool_calls:
                     final_text = text
                     break
+                norm = _norm_text(text)
+                if norm and norm in said:
+                    # The model is repeating the same sentence: it is looping. Stop here.
+                    log.info("stopping turn: the model repeated itself")
+                    final_text = text
+                    break
+                if norm:
+                    said.append(norm)
                 images: list[ImagePart] = []
                 for call in resp.tool_calls:
                     cancel.raise_if_cancelled()
+                    sig = _signature(call)
+                    if sig in done_ok:
+                        repeats += 1
+                        out = (
+                            "[skipped] This exact action already succeeded in this task; do not repeat it. "
+                            "If the goal is reached, reply with a one-sentence summary and stop."
+                        )
+                        messages.append(
+                            Message("tool", [TextPart(out)], tool_call_id=call.id, name=call.name)
+                        )
+                        continue
                     res = await self.executor.execute(call, cancel)
                     result.actions += 1
+                    if res.ok and call.name not in _REPEATABLE_TOOLS:
+                        done_ok.add(sig)
                     out = res.for_model()
                     if res.untrusted:
                         self._warn_injection(call.name, res.output)
                         out = wrap_untrusted(call.name, out)
                     messages.append(Message("tool", [TextPart(out)], tool_call_id=call.id, name=call.name))
                     images.extend(res.images)
+                if repeats >= 2:
+                    log.info("stopping turn: the model kept repeating finished actions")
+                    final_text = text or ("Pronto." if self.language.startswith("pt") else "Done.")
+                    break
                 if images:
                     messages.append(
                         Message(

@@ -232,10 +232,18 @@ async def test_multi_step_files_scenario06(tmp_path: Path) -> None:
             reply("Criei a pasta, o arquivo e organizei em ordem alfabética."),
         ]
     )
-    agent, *_ = build(chat, notepad_desktop(), SecuritySettings(allowed_dirs=[str(work)]))
+    agent, bus, approvals, _ = build(chat, notepad_desktop(), SecuritySettings(allowed_dirs=[str(work)]))
+    asked: list[ApprovalRequested] = []
+
+    def approve(e: ApprovalRequested) -> None:  # overwriting an existing file needs the user's "yes"
+        asked.append(e)
+        threading.Timer(0.02, approvals.resolve, args=(e.request_id, True)).start()
+
+    bus.subscribe(ApprovalRequested, approve)
     res = await agent.run_turn("crie uma pasta de teste com um arquivo e organize", CancelToken())
     assert (work / "teste_wingover" / "notas.txt").read_text(encoding="utf-8") == "abacaxi\nbanana\nmaçã\n"
     assert res.actions == 4
+    assert len(asked) == 1  # only the overwrite asked; creating new things did not
 
 
 async def test_cancel_during_model_call_is_fast() -> None:
@@ -276,3 +284,16 @@ async def test_blocked_apps_cannot_be_opened(blocked: str) -> None:
     await agent.run_turn(f"abra o {blocked}", CancelToken())
     out = next(m.plain_text for m in chat.requests[1] if m.role == "tool")
     assert "blocked" in out
+
+
+async def test_model_repeating_a_finished_action_is_stopped() -> None:
+    """A local model that keeps closing the same window and saying the same thing must not loop."""
+    desk = notepad_desktop()
+    again = [
+        reply("Fechei.", call("window_action", window="Bloco de Notas", action="minimize")) for _ in range(6)
+    ]
+    chat = ScriptedChat([*again, reply("nunca chega aqui")])
+    agent, *_ = build(chat, desk)
+    res = await agent.run_turn("minimiza o bloco de notas", CancelToken())
+    assert res.actions == 1  # done once; the repeats were skipped, then the turn stopped
+    assert len(chat.requests) <= 3

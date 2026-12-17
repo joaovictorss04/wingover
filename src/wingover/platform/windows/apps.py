@@ -22,8 +22,10 @@ import threading
 import time
 import unicodedata
 import winreg
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 ALLOWED_SCHEMES = {
     "http", "https", "mailto", "ms-settings", "calculator", "ms-screenclip", "ms-photos",
@@ -55,6 +57,12 @@ ALIASES: dict[str, str] = {
     "power bi": "PBIDesktop.exe", "power bi desktop": "PBIDesktop.exe",
     "wordpad": "write.exe", "relogio": "ms-clock:", "clock": "ms-clock:",
     "loja": "ms-windows-store:", "microsoft store": "ms-windows-store:",
+}  # fmt: skip
+# Known user folders (they follow OneDrive redirection). Only these exact shell: names are allowed.
+SHELL_FOLDERS = {
+    f.casefold(): f
+    for f in ("shell:Downloads", "shell:Personal", "shell:My Pictures", "shell:My Music", "shell:My Video",
+              "shell:Desktop", "shell:Profile")
 }  # fmt: skip
 BROWSER_NAMES = {"browser", "navegador", "web browser", "navegador web", "internet", "default browser"}
 
@@ -133,13 +141,35 @@ _shortcuts_cache: tuple[float, dict[str, Path]] | None = None
 _store_cache: tuple[float, dict[str, str]] | None = None
 _cache_lock = threading.Lock()
 _CACHE_TTL = 300.0
+_refreshing: set[str] = set()
+
+
+def _stale(cache: tuple[float, Any] | None, name: str, refresh: Callable[[], Any]) -> Any | None:
+    """Fresh cache -> value; expired cache -> old value now, rebuilt in the background; none -> None."""
+    with _cache_lock:
+        if cache is None:
+            return None
+        if time.monotonic() - cache[0] >= _CACHE_TTL and name not in _refreshing:
+            _refreshing.add(name)
+
+            def run() -> None:
+                try:
+                    refresh()
+                finally:
+                    with _cache_lock:
+                        _refreshing.discard(name)
+
+            threading.Thread(target=run, name=f"refresh-{name}", daemon=True).start()
+        return cache[1]
 
 
 def start_menu_shortcuts() -> dict[str, Path]:
+    cached = _stale(_shortcuts_cache, "shortcuts", _scan_shortcuts)
+    return cached if cached is not None else _scan_shortcuts()
+
+
+def _scan_shortcuts() -> dict[str, Path]:
     global _shortcuts_cache
-    with _cache_lock:
-        if _shortcuts_cache and time.monotonic() - _shortcuts_cache[0] < _CACHE_TTL:
-            return _shortcuts_cache[1]
     found: dict[str, Path] = {}
     for d in _start_menu_dirs():
         for p in d.rglob("*.lnk"):
@@ -154,10 +184,12 @@ def start_menu_shortcuts() -> dict[str, Path]:
 
 def store_apps() -> dict[str, str]:
     """Name -> AppUserModelID for Start-menu apps (incl. Store/UWP), via Get-StartApps."""
+    cached = _stale(_store_cache, "store", _scan_store_apps)
+    return cached if cached is not None else _scan_store_apps()
+
+
+def _scan_store_apps() -> dict[str, str]:
     global _store_cache
-    with _cache_lock:
-        if _store_cache and time.monotonic() - _store_cache[0] < _CACHE_TTL:
-            return _store_cache[1]
     apps: dict[str, str] = {}
     try:
         # Fixed command line: no caller-provided text is ever interpolated.
@@ -179,6 +211,17 @@ def store_apps() -> dict[str, str]:
     with _cache_lock:
         _store_cache = (time.monotonic(), apps)
     return apps
+
+
+def is_known_name(target: str) -> bool:
+    """True when ``target`` names an app/folder exactly (never scans: uses only indexes already built)."""
+    raw = target.strip()
+    key = normalise(raw)
+    if raw.casefold() in SHELL_FOLDERS or key in BROWSER_NAMES or key in ALIASES:
+        return True
+    with _cache_lock:
+        caches = [c[1] for c in (_shortcuts_cache, _store_cache) if c is not None]
+    return any(key in c for c in caches)
 
 
 def best_match(query: str, names: list[str], cutoff: float = 0.72) -> str | None:
@@ -204,6 +247,8 @@ def resolve(target: str) -> tuple[str, str]:
     raw = target.strip().strip('"')
     if not raw:
         raise LaunchError("nothing to open")
+    if raw.casefold() in SHELL_FOLDERS:
+        return SHELL_FOLDERS[raw.casefold()], "shell_folder"
     scheme = _scheme(raw)
     if scheme:
         if scheme not in ALLOWED_SCHEMES:
@@ -256,11 +301,11 @@ def launch(target: str) -> Launched:
     """Open an app/document/folder/URL. Returns what was launched."""
     thing, kind = resolve(target)
     try:
-        if kind == "store_app":
+        if kind in {"store_app", "shell_folder"}:
             subprocess.Popen(["explorer.exe", thing])
         else:
             _startfile(thing)
     except OSError as exc:
         raise LaunchError(f"failed to open {target!r}: {exc.strerror or exc}") from exc
-    shown = thing if kind in {"url", "alias", "store_app"} else Path(thing).name
+    shown = thing if kind in {"url", "alias", "store_app", "shell_folder"} else Path(thing).name
     return Launched(shown, kind)

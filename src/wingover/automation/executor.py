@@ -5,6 +5,7 @@ allow / ask / deny → run on the automation thread → verify → report.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ctypes
 import logging
 import os
@@ -18,7 +19,7 @@ from urllib.parse import urlparse
 
 from pydantic import ValidationError
 
-from wingover.automation.tools import ToolContext, ToolRegistry, ToolResult, validation_message
+from wingover.automation.tools import ToolContext, ToolRegistry, ToolResult, find_window, validation_message
 from wingover.core.cancellation import Cancelled, CancelToken
 from wingover.core.config import SecuritySettings
 from wingover.core.events import ActionFinished, ActionStarted, EventBus
@@ -75,10 +76,19 @@ class ActionExecutor:
         self._pool.shutdown(wait=False, cancel_futures=True)
 
     # -- context ---------------------------------------------------------------
-    def _context(self) -> ActionContext:
+    def _context(self, tool: str = "", raw: dict[str, Any] | None = None) -> ActionContext:
         ctx = ActionContext()
+        raw = raw or {}
         try:
             win = self.observer.pick_window()
+            if tool in {"window_action", "focus_window"} and raw.get("window"):
+                # Judge the window the action targets, not whatever happens to be in front.
+                with contextlib.suppress(Exception):
+                    win = find_window(self.desktop, os.getpid(), str(raw["window"]))
+            if tool in {"click_element", "element_action", "set_value"} and raw.get("element_id") is not None:
+                el = self.observer.element(int(raw["element_id"]))
+                if el is not None:
+                    ctx.target_name = el.name
             if win is not None:
                 ctx.process_name, ctx.window_title, ctx.elevated_target = (
                     win.process_name,
@@ -110,7 +120,11 @@ class ActionExecutor:
         except PolicyError as exc:
             return ToolResult(False, f"policy: {exc}")
 
-        ctx = await self.on_automation_thread(self._context) if tool.targets_window else ActionContext()
+        ctx = (
+            await self.on_automation_thread(self._context, tool.name, raw)
+            if tool.targets_window
+            else ActionContext()
+        )
         assessment = assess(tool.name, tool.risk, raw, ctx)
         if tool.name == "web_fetch" and _looks_like_exfiltration(str(raw.get("url", ""))):
             assessment.raise_to(Risk.HIGH, "URL carries long or sensitive-looking data")

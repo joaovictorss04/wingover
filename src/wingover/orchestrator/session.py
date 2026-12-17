@@ -47,6 +47,18 @@ STOP_WORDS = re.compile(
 YES = re.compile(
     r"^\s*(sim|pode|pode sim|aprovado|aprovo|confirmo|confirma|ok|yes|go ahead)\b", re.IGNORECASE
 )
+SILENT_ON = re.compile(
+    r"^\s*(fica|fique|modo|entra no modo|ativa o modo)?\s*(em\s+)?"
+    r"(sil[eê]ncio|silencioso|quieto|calado|mudo)"
+    r"|^\s*(para|pare) de falar|^\s*n[aã]o (precisa )?fal(e|a) mais"
+    r"|^\s*sem voz|^\s*silent mode|^\s*stop talking",
+    re.IGNORECASE,
+)
+SILENT_OFF = re.compile(
+    r"^\s*(pode falar|volta a falar|volte a falar|fala comigo|responde falando|responda falando"
+    r"|modo voz|com voz|talk to me|speak again)\b[\s.!]*$",
+    re.IGNORECASE,
+)
 # A new utterance that arrives this soon after the previous one, while the assistant has not
 # answered or acted yet, continues the same request (the user only paused mid-sentence).
 MERGE_WINDOW_S = 5.0
@@ -217,6 +229,9 @@ class Session:
                 self.agent.live = self.live
                 self._live_task = asyncio.get_running_loop().create_task(self.live.run(self._voice_token))
             asyncio.get_running_loop().create_task(self.agent.warmup())
+        warm_apps = getattr(self._desktop, "warm_app_index", None)
+        if warm_apps is not None:
+            asyncio.get_running_loop().run_in_executor(None, warm_apps)
         if self.voice_enabled:
             await self._setup_voice()
 
@@ -257,6 +272,8 @@ class Session:
                 speaking=lambda: bool(self.speaker and self.speaker.is_speaking),
                 echo_text=lambda: self.speaker.recent_text() if self.speaker is not None else "",
                 on_speech_start=self._on_speech_start,
+                on_partial=self._on_partial,
+                early_end=self._is_instant,
                 on_barge_in=self._on_barge_in,
                 on_utterance=self._on_utterance,
                 vad_in_thread=True,
@@ -339,6 +356,28 @@ class Session:
     def turn_running(self) -> bool:
         return self._turn_task is not None and not self._turn_task.done()
 
+    def _is_instant(self, text: str) -> bool:
+        """True when ``text`` is a complete instant command (lets the mic end the utterance early)."""
+        if not self.config.instant_commands or self.approvals.pending_ids or self.turn_running:
+            return False
+        from wingover.agents.fast_path import is_complete, match
+
+        cmd = match(text)
+        return cmd is not None and is_complete(cmd, getattr(self._desktop, "knows_app", None))
+
+    def _on_partial(self, text: str) -> None:
+        """Live transcript while the user talks; also prepares the target of an instant command."""
+        self.bus.publish(TranscriptDelta(role="user", text=text, final=False))
+        if not self.config.instant_commands or self._desktop is None or self.executor is None:
+            return
+        from wingover.agents.fast_path import prefix_candidate
+
+        cmd = prefix_candidate(text)
+        prepare = getattr(self._desktop, "prepare_launch", None)
+        if cmd is not None and cmd.kind == "open" and prepare is not None and self.loop is not None:
+            # Resolve the app now (start menu / store lookup) so the launch is instant later.
+            self.loop.run_in_executor(None, prepare, cmd.target)
+
     def _on_speech_start(self) -> None:
         # Read the screen while the user is still talking.
         if self.live is not None:
@@ -368,6 +407,9 @@ class Session:
                 return None
         if STOP_WORDS.match(text):
             self.stop_current("voice")
+            return None
+        if SILENT_ON.match(text) or SILENT_OFF.match(text):
+            self.set_speak_replies(bool(SILENT_OFF.match(text)))
             return None
         if self.state.state == AssistantState.PAUSED:
             self.bus.publish(Notice(text="Paused — resume to continue."))
@@ -401,7 +443,13 @@ class Session:
         self._turn_actions0 = len(self.executor.history) if self.executor is not None else 0
         token = self.root.child()
         self._turn_token = token
-        self._turn_task = asyncio.get_running_loop().create_task(self._run_turn(request, token))
+        fast = None
+        if self.config.instant_commands and not merge and not previous and self.executor is not None:
+            from wingover.agents.fast_path import match
+
+            fast = match(text)
+        coro = self._run_fast(fast, text, token) if fast is not None else self._run_turn(request, token)
+        self._turn_task = asyncio.get_running_loop().create_task(coro)
         return await self._turn_task
 
     def _is_continuation(self, source: str) -> bool:
@@ -416,9 +464,76 @@ class Session:
         acted = self.executor is not None and len(self.executor.history) > self._turn_actions0
         return not acted
 
+    @property
+    def speaks(self) -> bool:
+        return self.speaker is not None and self.config.speak_replies
+
+    def set_speak_replies(self, on: bool) -> None:
+        """Turn spoken replies on/off (silent mode) and remember it."""
+        self.config.speak_replies = on
+        with contextlib.suppress(Exception):
+            self.config.save()
+        if not on and self.speaker is not None:
+            self.speaker.interrupt()
+        pt = self.config.language.lower().startswith("pt")
+        msg = (
+            ("Respostas por voz ligadas." if pt else "Spoken replies on.")
+            if on
+            else (
+                "Modo silencioso: vou só agir e mostrar o texto."
+                if pt
+                else "Silent mode: I'll act and show text."
+            )
+        )
+        self.bus.publish(Notice(text=msg))
+        self.bus.publish(TranscriptDelta(role="assistant", text=msg, final=True))
+
+    async def _run_fast(self, cmd: Any, text: str, token: CancelToken) -> TurnResult | None:
+        """Carry out an instant command with the agent's tools; fall back to the model if it fails."""
+        from wingover.agents.fast_path import plan
+        from wingover.providers.base import ToolCall
+
+        assert self.executor is not None
+        t0 = time.monotonic()
+        fg = ""
+        with contextlib.suppress(Exception):
+            win = await self.executor.on_automation_thread(self.executor.observer.pick_window)
+            fg = win.process_name if win is not None else ""
+        if cmd.target == "@foreground":
+            with contextlib.suppress(Exception):
+                win = await self.executor.on_automation_thread(self.executor.observer.pick_window)
+                if win is not None:
+                    cmd = type(cmd)(cmd.kind, f"#{win.hwnd:#x}", win.title)
+        said = cmd.describe(self.config.language)
+        self.state.set(AssistantState.EXECUTING, said)
+        ok = True
+        actions = 0
+        for i, (tool, args) in enumerate(plan(cmd, fg)):
+            res = await self.executor.execute(ToolCall(id=f"fast{i}", name=tool, arguments=args), token)
+            actions += 1
+            if not res.ok:
+                ok = False
+                break
+        if not ok:
+            log.info("instant command failed; asking the model")
+            self._turn_actions0 = len(self.executor.history)  # the failed try does not count as "acted"
+            return await self._run_turn(text, token)
+        result = TurnResult(said, 0, actions)
+        result.duration_s = time.monotonic() - t0
+        self.turns.append(result)
+        self.memory.add(text, said, actions)
+        self.bus.publish(TranscriptDelta(role="assistant", text=said, final=True))
+        if self.speaks:
+            self.speaker.feed(said)
+            self.speaker.flush()
+        log.info("instant command done in %.0f ms", result.duration_s * 1000)
+        if self.state.state not in (AssistantState.PAUSED, AssistantState.ERROR):
+            self.state.set(self._resting_state())
+        return result
+
     async def _run_turn(self, request: str, token: CancelToken) -> TurnResult | None:
         assert self.agent is not None
-        sink = _TrackingSink(self.speaker) if self.speaker is not None else None
+        sink = _TrackingSink(self.speaker) if self.speaks else None
         self._turn_sink = sink
         try:
             result = await self.agent.run_turn(request, token, sink)
@@ -433,12 +548,12 @@ class Session:
         if result.cancelled:
             return result
         if result.text:
-            if self.speaker is not None:
+            if self.speaks:
                 if not sink or not sink.fed:
                     await self.speaker.say(result.text)
             else:
                 self.bus.publish(TranscriptDelta(role="assistant", text=result.text, final=True))
-        if self.speaker is not None and self.speaker.is_speaking:
+        if self.speaks and self.speaker.is_speaking:
             self.state.set(AssistantState.SPEAKING)
             with contextlib.suppress(Exception):
                 await token.run(self.speaker.wait_done())

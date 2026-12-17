@@ -229,19 +229,29 @@ class Segmenter:
             run.silence_ms = 0.0
         forced = (len(run.frames) * self.frame_samples) / self.sample_rate >= self.max_segment_s
         if run.silence_ms >= self.s.min_silence_ms or forced:
-            keep_tail = run.silence_ms - self.s.speech_pad_ms
-            drop = int(max(0.0, keep_tail) // self.frame_ms) if not forced else 0
-            frames = run.frames[: len(run.frames) - drop] if drop else run.frames
-            pcm = np.concatenate(frames) if frames else np.zeros(0, np.int16)
-            events.append(
-                Segment(
-                    pcm=pcm,
-                    start_t=run.start_t,
-                    end_t=run.start_t + len(pcm) / self.sample_rate,
-                    sample_rate=self.sample_rate,
-                    barge_in=self._run_barge,
-                    forced=forced,
-                )
-            )
-            self._run = None
+            events.append(self._close(run, forced))
         return events
+
+    def _close(self, run: _Run, forced: bool = False) -> Segment:
+        keep_tail = run.silence_ms - self.s.speech_pad_ms
+        drop = int(max(0.0, keep_tail) // self.frame_ms) if not forced else 0
+        frames = run.frames[: len(run.frames) - drop] if drop else run.frames
+        pcm = np.concatenate(frames) if frames else np.zeros(0, np.int16)
+        self._run = None
+        return Segment(
+            pcm=pcm,
+            start_t=run.start_t,
+            end_t=run.start_t + len(pcm) / self.sample_rate,
+            sample_rate=self.sample_rate,
+            barge_in=self._run_barge,
+            forced=forced,
+        )
+
+    def end_now(self) -> Segment | None:
+        """Close the current segment early (the caller already knows the sentence is complete)."""
+        return self._close(self._run) if self._run is not None else None
+
+    @property
+    def current(self) -> _Run | None:
+        """The segment being recorded, if any (frames so far and trailing silence)."""
+        return self._run

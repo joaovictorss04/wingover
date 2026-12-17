@@ -137,8 +137,13 @@ def _target_window(ctx: ToolContext) -> WindowInfo | None:
 
 
 def _find_window(ctx: ToolContext, query: str) -> WindowInfo:
+    return find_window(ctx.desktop, ctx.own_pid, query)
+
+
+def find_window(desktop: DesktopBackend, own_pid: int, query: str) -> WindowInfo:
+    """The window a title substring, process name or ``#id`` refers to (raises PolicyError if none)."""
     q = query.strip()
-    wins = [w for w in ctx.desktop.list_windows() if w.pid != ctx.own_pid and w.visible and w.title]
+    wins = [w for w in desktop.list_windows() if w.pid != own_pid and w.visible and w.title]
     if q.startswith("#"):
         try:
             hwnd = int(q[1:], 0)

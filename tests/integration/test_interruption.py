@@ -157,3 +157,39 @@ async def test_prefetch_while_busy_does_nothing() -> None:
     live.prefetch()
     assert not live.refreshing and observer.observations == 0
 
+
+def test_instant_command_skips_the_model(make_session) -> None:  # type: ignore[no-untyped-def]
+    chat = ScriptedChat([])
+    s = make_session(chat)
+    assert s.loop is not None
+    before = len(user_texts(chat))
+    asyncio.run_coroutine_threadsafe(
+        s.handle_request("minimiza o documentos", source="voice"), s.loop
+    ).result(10)
+    deadline = time.monotonic() + 5
+    while (not s.turns) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert s.turns and s.turns[-1].actions == 1
+    assert len(user_texts(chat)) == before  # the model was never asked
+    assert s._desktop.windows[0].info.minimized  # type: ignore[union-attr]
+
+
+def test_failed_instant_command_falls_back_to_the_model(make_session) -> None:  # type: ignore[no-untyped-def]
+    chat = ScriptedChat([reply("Não encontrei esse app.")])
+    s = make_session(chat)
+    assert s.loop is not None
+    asyncio.run_coroutine_threadsafe(s.handle_request("abre o teste um", source="voice"), s.loop).result(10)
+    deadline = time.monotonic() + 5
+    while (not s.turns) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert user_texts(chat)[-1].startswith("abre o teste um")
+
+
+def test_silent_mode_by_voice(make_session) -> None:  # type: ignore[no-untyped-def]
+    s = make_session(ScriptedChat([]))
+    assert s.loop is not None
+    assert s.config.speak_replies is False  # silent by default
+    asyncio.run_coroutine_threadsafe(s.handle_request("pode falar", source="voice"), s.loop).result(10)
+    assert s.config.speak_replies is True
+    asyncio.run_coroutine_threadsafe(s.handle_request("fica em silêncio", source="voice"), s.loop).result(10)
+    assert s.config.speak_replies is False

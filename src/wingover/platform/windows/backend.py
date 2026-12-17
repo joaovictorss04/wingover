@@ -11,6 +11,7 @@ emergency stop always works.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import queue
 import threading
@@ -154,6 +155,23 @@ class WindowsDesktop:
         return str(apps.launch(target))
 
     # -- accessibility ----------------------------------------------------------------------
+    def warm_app_index(self) -> None:
+        """Index Start-menu shortcuts and Store apps ahead of time (Store lookup takes ~1–2 s cold)."""
+        try:
+            apps.start_menu_shortcuts()
+            apps.store_apps()
+        except Exception as exc:
+            log.debug("app index warm-up failed: %s", exc)
+
+    def knows_app(self, target: str) -> bool:
+        """True when ``target`` is an exact app/folder name (indexes only, never blocks)."""
+        return apps.is_known_name(target)
+
+    def prepare_launch(self, target: str) -> None:
+        """Resolve ``target`` now so a launch moments later is instant (nothing is started)."""
+        with contextlib.suppress(Exception):
+            apps.resolve(target)
+
     def snapshot(self, hwnd: int | None = None, max_elements: int = 200) -> list[UIElement]:
         def run() -> list[UIElement]:
             h = hwnd

@@ -4,7 +4,8 @@
 |-----------|-------------------------------------------|----------------------------|
 | LOW       | open Calculator, read the screen          | run                        |
 | MODERATE  | edit a file in an allowed folder          | run, per permissions       |
-| HIGH      | delete files, send messages, run commands | explicit user confirmation |
+| HIGH      | delete/overwrite files, send messages, run commands | explicit user confirmation |
+|           | install/uninstall, destructive buttons, change Windows settings | explicit user confirmation |
 | CRITICAL  | admin/system changes, money, passwords    | blocked by default         |
 
 Tools declare a base risk; :func:`assess` raises it from the arguments and the
@@ -43,6 +44,7 @@ class ActionContext:
     focused_is_password: bool = False
     focused_control: str = ""
     elevated_target: bool = False
+    target_name: str = ""  # name of the UI element the action targets (button label, menu item…)
 
 
 @dataclass
@@ -75,8 +77,21 @@ _ADMIN_PROCESSES = {
     "taskschd.msc",
     "diskmgmt.msc",
     "securityhealthui.exe",
-    "systemsettings.exe",
 }
+# Windows Settings: looking, closing and minimising are fine; changing anything needs a "yes".
+_SETTINGS_PROCESSES = {"systemsettings.exe"}
+# Labels of buttons/menu items whose effect can install, remove or damage something.
+_DESTRUCTIVE_LABEL = re.compile(
+    r"(?i)\b(desinstal\w*|uninstall\w*|instal\w*|install\w*|upgrade|"
+    r"excluir|exclua|delete|deletar|apagar|apague|remover|remova|remove|formatar|format|"
+    r"redefinir|reset\w*|restaurar|restore|reverter|esvaziar|wipe|erase|"
+    r"desativar|disable|reiniciar|restart|desligar|shut ?down|sobrescrever|overwrite)\b"
+)
+_INSTALL_TEXT = re.compile(
+    r"(?i)(\bwinget\s+(install|uninstall|upgrade)|\bchoco\s+(install|uninstall)|\bscoop\s+(install|uninstall)|"
+    r"\bmsiexec\b|\bpip3?\s+(install|uninstall)|\bnpm\s+(i|install|uninstall)\b|"
+    r"\b(add|remove)-appxpackage\b|\b(install|uninstall)-(package|module)\b)"
+)
 _SHELL_PROCESSES = {"cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe", "wt.exe", "bash.exe"}
 _MESSAGING_PROCESSES = {
     "outlook.exe",
@@ -109,7 +124,17 @@ def assess(tool: str, base: Risk, args: dict[str, Any], ctx: ActionContext | Non
     if proc in _ADMIN_PROCESSES:
         a.raise_to(Risk.CRITICAL, f"administrative tool in foreground ({proc})")
 
-    is_input = tool in {"type_text", "press_keys", "set_value", "click_element", "click_point", "drag"}
+    is_input = tool in {
+        "type_text", "press_keys", "set_value", "click_element", "click_point", "drag", "element_action",
+    }  # fmt: skip
+    if is_input and proc in _SETTINGS_PROCESSES:
+        a.raise_to(Risk.HIGH, "changes Windows settings")
+    if (
+        tool in {"click_element", "element_action"}
+        and ctx.target_name
+        and _DESTRUCTIVE_LABEL.search(ctx.target_name)
+    ):
+        a.raise_to(Risk.HIGH, f'button "{ctx.target_name[:40]}" can install, remove or change something')
     if is_input and ctx.focused_is_password and tool in {"type_text", "set_value", "press_keys"}:
         a.raise_to(Risk.CRITICAL, "focused field is a password field — Wingover never types passwords")
     if is_input and title and _FINANCIAL_TITLE.search(title):
@@ -120,6 +145,10 @@ def assess(tool: str, base: Risk, args: dict[str, Any], ctx: ActionContext | Non
     text = " ".join(str(v) for k, v in args.items() if k in {"text", "value", "keys", "command"})
     if text and proc in _SHELL_PROCESSES and tool in {"type_text", "set_value"}:
         a.raise_to(Risk.HIGH, "typing into a command shell")
+    if text and _INSTALL_TEXT.search(text):
+        a.raise_to(
+            Risk.CRITICAL if proc in _SHELL_PROCESSES else Risk.HIGH, "installs or uninstalls software"
+        )
     if text and _DANGEROUS_TEXT.search(text):
         a.raise_to(Risk.CRITICAL if proc in _SHELL_PROCESSES else Risk.HIGH, "destructive command text")
 
@@ -135,6 +164,8 @@ def assess(tool: str, base: Risk, args: dict[str, Any], ctx: ActionContext | Non
         if keys in {"win+r", "win+x", "ctrl+shift+esc", "ctrl+alt+delete", "ctrl+alt+del"}:
             a.raise_to(Risk.HIGH, "opens a system launcher / admin surface")
 
+    if tool == "write_file" and args.get("overwrite"):
+        a.raise_to(Risk.HIGH, "overwrites an existing file")
     if tool == "window_action" and args.get("action") == "close":
         a.raise_to(Risk.MODERATE, "closing a window may discard unsaved work")
     return a

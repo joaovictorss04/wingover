@@ -247,10 +247,16 @@ class SettingsDialog(QDialog):
         self.vad.setValue(round((1.0 - c.audio.vad.threshold) * 100))
         self.barge_in = QCheckBox()
         self.barge_in.setChecked(c.audio.barge_in)
+        self.speak_replies = QCheckBox()
+        self.speak_replies.setChecked(c.speak_replies)
+        self.instant_commands = QCheckBox()
+        self.instant_commands.setChecked(c.instant_commands)
         f.addRow(t("settings.input_device"), self.input_device)
         f.addRow(t("settings.output_device"), self.output_device)
         f.addRow(t("settings.vad"), self.vad)
         f.addRow(t("settings.barge_in"), self.barge_in)
+        f.addRow(t("settings.speak_replies"), self.speak_replies)
+        f.addRow(t("settings.instant_commands"), self.instant_commands)
         return w
 
     def _vision(self) -> QWidget:
@@ -434,6 +440,8 @@ class SettingsDialog(QDialog):
         c.audio.output_device = self.output_device.currentData() or None
         c.audio.vad.threshold = round(1.0 - self.vad.value() / 100, 2)
         c.audio.barge_in = self.barge_in.isChecked()
+        c.speak_replies = self.speak_replies.isChecked()
+        c.instant_commands = self.instant_commands.isChecked()
         v = c.vision
         v.capture = self.capture.currentData()
         v.min_fps = self.min_fps.value()

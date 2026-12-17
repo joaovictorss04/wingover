@@ -193,6 +193,8 @@ class AppConfig(BaseModel):
     mode: Mode = Mode.HYBRID
     language: str = "pt-BR"
     assistant_name: str = "Wingover"
+    speak_replies: bool = False  # silent mode by default: act and show text; True = also speak
+    instant_commands: bool = True  # simple commands ("abre o explorador") skip the AI model
     profiles: list[ProviderProfile] = Field(
         default_factory=lambda: [
             ProviderProfile(name="openai", kind=ProviderKind.OPENAI),
