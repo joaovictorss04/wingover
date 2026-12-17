@@ -46,10 +46,31 @@ def cmd_gui(args: argparse.Namespace) -> int:
     session.on_quit = lambda: QMetaObject.invokeMethod(app, "quit", Qt.ConnectionType.QueuedConnection)
     session.start()
     ui.show()
+    _quit_on_console_signals(app)
     code = app.exec()
     ui.shutdown()
     session.stop()
     return int(code)
+
+
+def _quit_on_console_signals(app: object) -> None:
+    """Make Ctrl+C / Ctrl+Break in the console close the app cleanly.
+
+    Qt's event loop does not return to Python on its own, so a light timer lets the signal handler run.
+    """
+    import signal
+
+    from PySide6.QtCore import QTimer
+
+    def _quit(*_: object) -> None:
+        app.quit()  # type: ignore[attr-defined]
+
+    for name in ("SIGINT", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), _quit)
+    tick = QTimer(app)  # type: ignore[arg-type]
+    tick.timeout.connect(lambda: None)
+    tick.start(250)
 
 
 def cmd_run(args: argparse.Namespace) -> int:
