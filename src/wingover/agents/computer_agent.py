@@ -14,7 +14,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Any, Protocol
 
 from wingover.automation.executor import ActionExecutor
 from wingover.automation.tools import ToolRegistry
@@ -59,8 +59,10 @@ Reply in the user's language ({language}). Your replies are spoken aloud: be bri
 usually one or two short sentences. No markdown, lists or emojis in speech.
 
 How to work:
-- You receive an observation of the foreground window: numbered UI elements from the accessibility
-  tree ([id] role "name" = value @x,y) and sometimes a screenshot with the same numbers drawn on it.
+- With requests about the screen you receive an observation of the foreground window: numbered UI
+  elements from the accessibility tree ([id] role "name" = value @x,y) and sometimes a screenshot
+  with the same numbers drawn on it. Otherwise you only get the active window's name: just answer,
+  or call observe_screen first if acting on the screen is needed.
 - Prefer element ids (click_element, set_value, element_action, type_text with element_id) over pixel
   coordinates. Use click_point only for things without an id, in screenshot pixels.
 - Keyboard shortcuts are fast and reliable (ctrl+l for the address bar, ctrl+s to save, win+d, alt+tab…).
@@ -121,7 +123,28 @@ class ComputerAgent:
         self.budget = budget
         self.cost_fn = cost_fn
         self.is_local_model = is_local_model
+        self.live: Any = None  # optional vision.live.LiveScreen (set by the session)
         self.keep_images = keep_images
+
+    async def warmup(self) -> None:
+        """Prime a local server's prompt cache with the system prompt and tools.
+
+        llama.cpp reuses the longest matching prefix, so the first real turn only
+        processes the new user message. Skipped for cloud models (it would cost money).
+        """
+        if not self.is_local_model:
+            return
+        allowed = self.executor.policy.s.allowed_dirs
+        messages = [
+            Message.text("system", system_prompt(self.language, self.assistant_name, allowed, self.mode)),
+            Message.text("user", "ok"),
+        ]
+        t0 = time.monotonic()
+        try:
+            await self.chat.chat(messages, self.registry.specs(), max_tokens=1)
+            log.info("local model warmed up in %.0f ms", (time.monotonic() - t0) * 1000)
+        except Exception as exc:
+            log.info("model warm-up skipped: %s", exc)
 
     async def run_turn(self, request: str, cancel: CancelToken, sink: TextSink | None = None) -> TurnResult:
         t0 = time.monotonic()
@@ -133,21 +156,42 @@ class ComputerAgent:
         ]
         messages += self.memory.messages()
 
-        # Initial observation (cheap UIA text; screenshot when the request is visual).
-        self.state.set(AssistantState.OBSERVING, "reading the screen")
-        detail = "auto" if _VISUAL_CUES.search(request) else "elements"
+        # Initial context. Visual requests get the full observation (taken from the live
+        # screen cache when it still matches the screen); other requests only get the
+        # active window's name, which keeps the prompt short and the reply fast — the
+        # model calls `observe` itself if it turns out to need the screen.
+        visual = bool(_VISUAL_CUES.search(request))
+        obs = None
+        brief = ""
         try:
-            obs = await cancel.run(
-                self.executor.on_automation_thread(
-                    lambda: self.executor.observer.observe(detail=detail, first=detail == "auto")
-                )
-            )
+            if visual:
+                if self.live is not None:
+                    obs = await cancel.run(self.live.take())
+                if obs is None:
+                    self.state.set(AssistantState.OBSERVING, "reading the screen")
+                    obs = await cancel.run(
+                        self.executor.on_automation_thread(
+                            lambda: self.executor.observer.observe(detail="auto", first=True)
+                        )
+                    )
+            else:
+                win = await cancel.run(self.executor.on_automation_thread(self.executor.observer.pick_window))
+                if win is not None and win.title:
+                    brief = f'"{win.title}" ({win.process_name})'
         except Cancelled:
             raise
         except Exception as exc:
             log.warning("initial observation failed: %s", exc)
             obs = None
         user_parts: list[TextPart | ImagePart] = [TextPart(request)]
+        if brief:
+            user_parts.append(
+                TextPart(
+                    "\n\nActive window (observed content): "
+                    + wrap_untrusted("window", brief)
+                    + "\nCall observe_screen if you need to see or act on the screen."
+                )
+            )
         if obs is not None:
             self._warn_injection("screen", obs.text)
             user_parts.append(

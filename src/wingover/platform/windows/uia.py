@@ -69,10 +69,17 @@ INTERACTIVE_TYPES = {
 VALUE_TYPES = {"Edit", "ComboBox", "Document", "Spinner"}
 ACTION_PATTERNS = {"Invoke", "Value", "Toggle", "ExpandCollapse", "SelectionItem"}
 MAX_VALUE_CHARS = 500
+FALLBACK_MAX_NODES = 600  # level-by-level fallback limits
+FALLBACK_MAX_CHILDREN = 150
+FALLBACK_BUDGET_S = 1.2
 
 
 class UiaError(Exception):
     pass
+
+
+class _UseFallback(Exception):
+    """Internal: skip the subtree cache for a window known to reject it."""
 
 
 @dataclass
@@ -147,6 +154,7 @@ class UiaClient:
         self._next_id = 1
         self.last_snapshot_ms = 0.0
         self.last_snapshot_total = 0
+        self._walk_windows: set[int] = set()  # windows whose subtree cache fails: walk them directly
 
     # -- reading ---------------------------------------------------------------
     def _read(self, el: Any, depth: int, parent: int, under_password: bool) -> _Node:
@@ -179,10 +187,57 @@ class UiaClient:
         t0 = time.perf_counter()
         try:
             root = self.uia.ElementFromHandle(hwnd)
-            cached = root.BuildUpdatedCache(self._subtree_cr)
         except COMError as exc:
             raise UiaError(f"UI Automation could not read window 0x{hwnd:x}: {exc}") from exc
+        try:
+            if hwnd in self._walk_windows:
+                raise _UseFallback
+            nodes = self._walk_cached(root.BuildUpdatedCache(self._subtree_cr))
+        except (COMError, _UseFallback) as exc:
+            self._walk_windows.add(hwnd)
+            # Some apps (e.g. WinUI 3 windows with very large trees) fail a whole-subtree
+            # cache with E_FAIL but answer per-parent child queries.
+            log.debug("subtree cache failed for 0x%x (%s); walking it level by level", hwnd, exc)
+            try:
+                nodes = self._breadth_first(root)
+            except COMError as exc2:
+                raise UiaError(f"UI Automation could not read window 0x{hwnd:x}: {exc2}") from exc2
+        return self._finish(nodes, max_elements, t0)
 
+    def _breadth_first(self, root: Any) -> list[_Node]:
+        """Level-by-level walk with one cross-process call per parent, bounded in nodes and time.
+
+        A single FindAll over a huge tree (e.g. a long chat history) can take seconds;
+        this returns the shallow, usually interactive part of the window quickly.
+        """
+        t_end = time.perf_counter() + FALLBACK_BUDGET_S
+        nodes = [self._read(root.BuildUpdatedCache(self._element_cr), 0, -1, False)]
+        level: list[tuple[Any, int]] = [(root, 0)]
+        while level and len(nodes) < FALLBACK_MAX_NODES and time.perf_counter() < t_end:
+            nxt: list[tuple[Any, int]] = []
+            for el, idx in level:
+                if len(nodes) >= FALLBACK_MAX_NODES or time.perf_counter() >= t_end:
+                    break
+                kids = _safe(
+                    lambda el=el: el.FindAllBuildCache(
+                        UIA.TreeScope_Children, self.uia.ControlViewCondition, self._element_cr
+                    )
+                )
+                if kids is None:
+                    continue
+                parent = nodes[idx]
+                under_pw = parent.under_password or parent.is_password
+                length = min(_safe(lambda k=kids: k.Length, 0) or 0, FALLBACK_MAX_CHILDREN)
+                for i in range(length):
+                    child = _safe(lambda k=kids, i=i: k.GetElement(i))
+                    if child is None:
+                        continue
+                    nodes.append(self._read(child, parent.depth + 1, idx, under_pw))
+                    nxt.append((child, len(nodes) - 1))
+            level = nxt
+        return nodes
+
+    def _walk_cached(self, cached: Any) -> list[_Node]:
         nodes: list[_Node] = []
         stack: list[tuple[Any, int, int, bool]] = [(cached, 0, -1, False)]
         while stack:
@@ -200,7 +255,9 @@ class UiaClient:
                 child = _safe(lambda k=kids, i=i: k.GetElement(i))
                 if child is not None:
                     stack.append((child, depth + 1, idx, child_pw))
+        return nodes
 
+    def _finish(self, nodes: list[_Node], max_elements: int, t0: float) -> list[UIElement]:
         ranked = sorted(range(len(nodes)), key=lambda i: (nodes[i].priority(), i))
         keep = {i for i in ranked[:max_elements] if nodes[i].priority() < 9}
         keep.add(0)  # always keep the window itself

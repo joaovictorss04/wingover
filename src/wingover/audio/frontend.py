@@ -64,6 +64,22 @@ def is_probable_hallucination(text: str, duration_ms: int) -> bool:
     return "amara.org" in n
 
 
+def is_probable_echo(text: str, spoken: str) -> bool:
+    """True when ``text`` looks like the mic hearing the assistant's own speech.
+
+    Without echo cancellation, speakers leak into the mic. A transcript of three
+    or more words, most of which the assistant just said, is treated as echo.
+    Short replies ("sim", "não", "para") always pass, so voice approvals and
+    stop words keep working.
+    """
+    words = _norm(text).split()
+    if len(words) < 3 or not spoken:
+        return False
+    said = set(_norm(spoken).split())
+    hits = sum(1 for w in words if w in said)
+    return hits / len(words) >= 0.75
+
+
 class VoiceFrontend:
     def __init__(
         self,
@@ -73,6 +89,8 @@ class VoiceFrontend:
         settings: AudioSettings | None = None,
         language: str = "pt-BR",
         speaking: Callable[[], bool] | None = None,
+        echo_text: Callable[[], str] | None = None,
+        on_speech_start: Callable[[], None] | None = None,
         on_barge_in: Callable[[], None] | None = None,
         on_utterance: Callable[[str, Segment], Awaitable[None] | None] | None = None,
         min_utterance_ms: int = 250,
@@ -84,6 +102,8 @@ class VoiceFrontend:
         self.settings = settings or AudioSettings()
         self.language = language
         self._speaking = speaking or (lambda: False)
+        self.echo_text = echo_text
+        self.on_speech_start = on_speech_start
         self.on_barge_in = on_barge_in
         self.on_utterance = on_utterance
         self.min_utterance_ms = min_utterance_ms
@@ -144,6 +164,11 @@ class VoiceFrontend:
             if isinstance(ev, SpeechStart):
                 self.starts.append(ev)
                 self.bus.publish(SpeechStarted(during_playback=ev.barge_in))
+                if self.on_speech_start is not None:
+                    try:
+                        self.on_speech_start()
+                    except Exception:
+                        log.exception("speech-start handler failed")
                 if ev.barge_in:
                     self.bus.publish(BargeIn(latency_ms=ev.latency_ms))
                     if self.on_barge_in is not None:
@@ -184,6 +209,9 @@ class VoiceFrontend:
         text = tr.text.strip()
         if is_probable_hallucination(text, seg.duration_ms):
             log.debug("dropped probable hallucination: %r", text)
+            return
+        if self.echo_text is not None and is_probable_echo(text, self.echo_text()):
+            log.debug("dropped probable echo of the assistant's speech")
             return
         self.transcripts.append(tr)
         turn = uuid.uuid4().hex[:8]

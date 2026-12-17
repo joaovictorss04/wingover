@@ -106,6 +106,7 @@ class FasterWhisperSTT(SpeechToText):
         self.cpu_threads = cpu_threads or max(1, min(8, (os.cpu_count() or 4) // 2))
         self._model = None
         self._lock = threading.Lock()
+        self._load_lock = threading.Lock()
         self.device = ""
         self.compute_type = ""
         self.load_ms = 0.0
@@ -136,16 +137,32 @@ class FasterWhisperSTT(SpeechToText):
         """Load (and validate) the model. Blocking; call from a worker thread."""
         if self._model is not None:
             return
+        with self._load_lock:  # warm-up and the first utterance may race
+            if self._model is None:
+                self._load()
+
+    def _model_source(self) -> str:
+        """Local model folder when already downloaded (no network check), else the model name."""
+        try:
+            from faster_whisper.utils import download_model
+
+            path = download_model(self.model_size, local_files_only=True, cache_dir=str(self.download_root))
+            return str(path)
+        except Exception:
+            return self.model_size
+
+    def _load(self) -> None:
         from faster_whisper import WhisperModel
 
         _add_nvidia_dll_dirs()
         self.download_root.mkdir(parents=True, exist_ok=True)
         last_exc: Exception | None = None
+        source = self._model_source()
         for device, compute in self._candidates():
             t0 = time.perf_counter()
             try:
                 model = WhisperModel(
-                    self.model_size,
+                    source,
                     device=device,
                     compute_type=compute,
                     download_root=str(self.download_root),

@@ -47,6 +47,9 @@ STOP_WORDS = re.compile(
 YES = re.compile(
     r"^\s*(sim|pode|pode sim|aprovado|aprovo|confirmo|confirma|ok|yes|go ahead)\b", re.IGNORECASE
 )
+# A new utterance that arrives this soon after the previous one, while the assistant has not
+# answered or acted yet, continues the same request (the user only paused mid-sentence).
+MERGE_WINDOW_S = 5.0
 NO = re.compile(r"^\s*(n[aã]o|negado|nega|n[aã]o pode|cancela|no)\b", re.IGNORECASE)
 
 
@@ -104,6 +107,12 @@ class Session:
         self._turn_token: CancelToken | None = None
         self._turn_task: asyncio.Task[TurnResult | None] | None = None
         self._last_request = ""
+        self._last_source = ""
+        self._last_request_t = 0.0
+        self._turn_sink: _TrackingSink | None = None
+        self._turn_actions0 = 0
+        self.live: Any = None
+        self._live_task: asyncio.Task[None] | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
@@ -201,6 +210,13 @@ class Session:
                 is_local_model=is_local,
                 cost_fn=lambda u, m: cost(u, m, getattr(self._chat, "provider_name", "")).usd,
             )
+            if cfg.vision.capture != "on_demand":
+                from wingover.vision.live import LiveScreen
+
+                self.live = LiveScreen(observer, self.executor.on_automation_thread, busy=self._live_busy)
+                self.agent.live = self.live
+                self._live_task = asyncio.get_running_loop().create_task(self.live.run(self._voice_token))
+            asyncio.get_running_loop().create_task(self.agent.warmup())
         if self.voice_enabled:
             await self._setup_voice()
 
@@ -239,6 +255,8 @@ class Session:
                 cfg.audio,
                 cfg.language,
                 speaking=lambda: bool(self.speaker and self.speaker.is_speaking),
+                echo_text=lambda: self.speaker.recent_text() if self.speaker is not None else "",
+                on_speech_start=self._on_speech_start,
                 on_barge_in=self._on_barge_in,
                 on_utterance=self._on_utterance,
                 vad_in_thread=True,
@@ -286,6 +304,10 @@ class Session:
         if self.loop is not None:
 
             async def _close() -> None:
+                if self._live_task is not None:
+                    self._live_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await self._live_task
                 if self.speaker is not None:
                     with contextlib.suppress(Exception):
                         await self.speaker.close()
@@ -306,6 +328,22 @@ class Session:
         return asyncio.run_coroutine_threadsafe(coro, self.loop)
 
     # ------------------------------------------------------------------ voice events
+    def _live_busy(self) -> bool:
+        return (
+            self.turn_running
+            or self.muted
+            or self.state.state in (AssistantState.PAUSED, AssistantState.ERROR)
+        )
+
+    @property
+    def turn_running(self) -> bool:
+        return self._turn_task is not None and not self._turn_task.done()
+
+    def _on_speech_start(self) -> None:
+        # Read the screen while the user is still talking.
+        if self.live is not None:
+            self.live.prefetch()
+
     def _on_barge_in(self) -> None:
         if self.speaker is not None:
             self.speaker.interrupt()
@@ -335,30 +373,53 @@ class Session:
             self.bus.publish(Notice(text="Paused — resume to continue."))
             return None
         previous = ""
-        if self._turn_task is not None and not self._turn_task.done():
+        merge = False
+        if self.turn_running:
             previous = self._last_request
+            merge = self._is_continuation(source)
             await self._cancel_turn("superseded")
         if self.agent is None:
             self.bus.publish(Notice(text="Configure an AI model in Settings > Models.", level="warning"))
             return None
-        request = (
-            text
-            if not previous
-            else (
-                f"{text}\n\n(Note: the user interrupted the previous request "
-                f'"{previous[:200]}". Its actions were '
-                "stopped; take that into account if relevant.)"
+        if merge:
+            # The user paused mid-sentence: the two pieces are one request.
+            text = f"{previous} {text}"
+            request = text
+        elif previous:
+            # The user talked over the assistant: the new message is now the request.
+            request = (
+                f"{text}\n\n(The user interrupted you; everything you were doing was stopped. "
+                f'Their previous request was "{previous[:200]}". Fulfil the message above as the '
+                "current request; use the previous one only if the message clearly refers to it, "
+                "e.g. a correction.)"
             )
-        )
+        else:
+            request = text
         self._last_request = text
+        self._last_source = source
+        self._last_request_t = time.monotonic()
+        self._turn_actions0 = len(self.executor.history) if self.executor is not None else 0
         token = self.root.child()
         self._turn_token = token
         self._turn_task = asyncio.get_running_loop().create_task(self._run_turn(request, token))
         return await self._turn_task
 
+    def _is_continuation(self, source: str) -> bool:
+        """True when the running turn has not answered or acted yet and the previous voice
+        utterance was moments ago, i.e. the new one most likely finishes the same sentence."""
+        if source != "voice" or self._last_source != "voice":
+            return False
+        if time.monotonic() - self._last_request_t > MERGE_WINDOW_S:
+            return False
+        if self._turn_sink is not None and self._turn_sink.fed:
+            return False
+        acted = self.executor is not None and len(self.executor.history) > self._turn_actions0
+        return not acted
+
     async def _run_turn(self, request: str, token: CancelToken) -> TurnResult | None:
         assert self.agent is not None
         sink = _TrackingSink(self.speaker) if self.speaker is not None else None
+        self._turn_sink = sink
         try:
             result = await self.agent.run_turn(request, token, sink)
         except Cancelled:

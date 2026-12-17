@@ -14,6 +14,7 @@ import logging
 import re
 import threading
 import time
+from collections import deque
 
 from wingover.audio.playback import Player
 from wingover.core.events import EventBus, TranscriptDelta
@@ -127,6 +128,7 @@ class Speaker:
         self.turn_id = ""
         self.first_audio_ms: float | None = None
         self._t_first_text: float | None = None
+        self._recent: deque[tuple[float, str]] = deque(maxlen=24)
         self.synth_ms: list[float] = []
 
     # -- lifecycle ---------------------------------------------------------------------
@@ -181,6 +183,12 @@ class Speaker:
         while self.is_speaking:
             await asyncio.sleep(poll)
 
+    def recent_text(self, within_s: float = 15.0) -> str:
+        """What the assistant queued for speech in the last ``within_s`` seconds (for echo filtering)."""
+        cutoff = time.monotonic() - within_s
+        with self._lock:
+            return " ".join(t for ts, t in self._recent if ts >= cutoff)
+
     def interrupt(self) -> None:
         """Stop speaking now: drop queued sentences and flush the player."""
         with self._lock:
@@ -218,6 +226,7 @@ class Speaker:
             return
         with self._lock:
             self._pending += 1
+            self._recent.append((time.monotonic(), text))
         self._queue.put_nowait((self._generation, text))
 
     async def _run(self) -> None:

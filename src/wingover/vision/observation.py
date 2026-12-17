@@ -32,6 +32,7 @@ from wingover.vision.change import thumb
 log = logging.getLogger(__name__)
 
 Detail = Literal["auto", "elements", "screenshot", "full"]
+UIA_RETRY_S = 30.0  # skip UI Automation on a window that just failed
 
 INTERACTIVE = {
     "Button",
@@ -109,6 +110,7 @@ class Observer:
         self._map = _ImageMap()
         self._window: WindowInfo | None = None
         self.observations = 0
+        self._uia_failed: dict[int, float] = {}  # hwnd -> monotonic time of the last failure
 
     # -- state used by tools ----------------------------------------------------
     def element(self, element_id: int) -> UIElement | None:
@@ -153,11 +155,16 @@ class Observer:
         win = self.pick_window(hwnd)
         self._window = win
         elements: list[UIElement] = []
-        if win is not None and not win.minimized:
+        failed_at = self._uia_failed.get(win.hwnd, 0.0) if win is not None else 0.0
+        if win is not None and not win.minimized and time.monotonic() - failed_at > UIA_RETRY_S:
             try:
                 elements = self.desktop.snapshot(win.hwnd, max_elements=self.s.max_elements)
+                self._uia_failed.pop(win.hwnd, None)
             except Exception as exc:  # unresponsive app, access denied, …
-                log.warning("UIA snapshot failed: %s", exc)
+                # Do not retry this window for a while: OCR / the screenshot cover it meanwhile.
+                level = logging.DEBUG if win.hwnd in self._uia_failed else logging.WARNING
+                log.log(level, "UIA snapshot failed (%s): %s", win.process_name, exc)
+                self._uia_failed[win.hwnd] = time.monotonic()
         timings["uia"] = (time.perf_counter() - t0) * 1000
         with self._lock:
             self._elements = {e.id: e for e in elements}
